@@ -1,0 +1,12 @@
+﻿<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Space Duel · Solo arena</title><link rel="stylesheet" href="style.css"><script defer src="duel.js"></script><script defer src="arena.js"></script></head>
+<body><main>
+<header><div class="brand"><i aria-hidden="true">◈</i><h1>SPACE DUEL</h1></div><span class="mode">SOLO ARENA</span></header>
+<section class="hud" aria-label="Match status"><div class="pilot"><div><b>YOU</b><span id="hp0">100 HP</span></div><meter id="bar0" min="0" max="100" value="100" aria-label="Your health"></meter></div>
+<div class="clock"><small>ROUND <span id="round">01</span></small><strong id="timer">01:30</strong></div>
+<div class="pilot rival"><div><b>CPU</b><span id="hp1">100 HP</span></div><meter id="bar1" min="0" max="100" value="100" aria-label="CPU health"></meter></div></section>
+<section class="field"><canvas width="1000" height="520" aria-label="Space duel arena"></canvas><section class="overlay" id="overlay"><div class="card"><small id="eyebrow">Solo duel</small><h2 id="heading">Ready to fly?</h2><p id="detail">Break the rival ship’s hull, or lead on health when time runs out.</p><button id="action">Launch duel</button></div></section></section>
+<section class="telemetry"><span>BOOST <b id="boost">READY</b></span><span>DUELS WON <b id="score">0 – 0</b></span><button id="pause" disabled>Pause</button></section>
+<footer><span><kbd>W</kbd> <kbd>S</kbd> Thrust / reverse</span><span><kbd>A</kbd> <kbd>D</kbd> Rotate</span><span><kbd>Space</kbd> Fire</span><span><kbd>Shift</kbd> Boost</span><span><kbd>Esc</kbd> Pause</span></footer>
+<div class="touch" aria-label="Flight controls"><button data-key="KeyA">Left</button><button data-key="KeyD">Right</button><button data-key="KeyW">Thrust</button><button data-key="KeyS">Reverse</button><button data-key="Space">Fire</button><button data-key="ShiftLeft">Boost</button></div>
+</main></body></html>
