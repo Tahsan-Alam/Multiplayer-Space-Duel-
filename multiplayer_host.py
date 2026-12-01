@@ -5,6 +5,7 @@ import contextlib
 import errno
 import json
 import logging
+import os
 import re
 import shutil
 import sys
@@ -13,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from aiohttp import web, WSMsgType
+from aiortc import RTCConfiguration, RTCIceServer, RTCPeerConnection, RTCSessionDescription
 from multiplayer_room import HOST, Room, encode
 
 ROOT = Path(__file__).resolve().parent
@@ -23,7 +25,13 @@ log = logging.getLogger("duel")
 
 
 class Gateway(asyncio.DatagramProtocol):
-    def __init__(self, tcp_port, udp_port):
+    def __init__(self, tcp_port, udp_port, public):
+        self.stun = os.environ.get('DUEL_STUN_URL', 'stun:stun.cloudflare.com:3478' if public else '')
+        servers = [RTCIceServer(self.stun)] if self.stun else []
+        if os.environ.get('DUEL_TURN_URL'):
+            servers.append(RTCIceServer(os.environ['DUEL_TURN_URL'],
+                                        username=os.getenv('DUEL_TURN_USER'),credential=os.getenv('DUEL_TURN_PASSWORD')))
+        self.rtc_config = RTCConfiguration(iceServers=servers)
         self.tcp_port = tcp_port
         self.core = (HOST,udp_port)
         self.listeners = set()
@@ -43,12 +51,47 @@ class Gateway(asyncio.DatagramProtocol):
             raise web.HTTPForbidden()
         if len(self.listeners)>=32:
             raise web.HTTPServiceUnavailable(text="Room is full. Try again later.")
-        ws = web.WebSocketResponse(max_msg_size=1024)
+        ws = web.WebSocketResponse(max_msg_size=32768)
         await ws.prepare(request)
         reader,writer = await asyncio.open_connection(HOST,self.tcp_port)
         channel = json.loads(await reader.readline())["channel"]
         queue = asyncio.Queue(maxsize=1)
         self.listeners.add(queue)
+
+        peer = RTCPeerConnection(self.rtc_config)
+        game = peer.createDataChannel("game", ordered=False, maxRetransmits=0)
+        rtc_ready = False
+        window_start, count = time.monotonic(), 0
+
+        def realtime(m):
+            nonlocal window_start, count
+            now = time.monotonic()
+            if now-window_start>=1:
+                window_start,count = now,0
+            count += 1
+            if count>120 or not isinstance(m,dict):
+                return
+            if m.get("type")=="fire":
+                packet = [channel,m.get("epoch"),m.get("shot")]
+            elif m.get("type")=="input":
+                packet = [channel,m.get("epoch"),m.get("seq"),m.get("turn"),m.get("thrust"),m.get("boost")]
+            else:
+                return
+            self.udp.sendto(encode(packet),self.core)
+
+        @game.on("message")
+        def receive_game(raw):
+            nonlocal rtc_ready
+            if isinstance(raw,str) and len(raw)<=1024:
+                if raw=="ready":
+                    rtc_ready = True
+                else:
+                    with contextlib.suppress(ValueError):
+                        realtime(json.loads(raw))
+
+        async def offer():
+            await peer.setLocalDescription(await peer.createOffer())
+            await ws.send_json(dict(type="offer_sdp",sdp=peer.localDescription.sdp,stun=self.stun))
 
         async def reliable():
             while line := await reader.readline():
@@ -56,9 +99,15 @@ class Gateway(asyncio.DatagramProtocol):
 
         async def snapshots():
             while True:
-                await ws.send_str((await queue.get()).decode())
+                packet = (await queue.get()).decode()
+                if rtc_ready and game.readyState=="open":
+                    if game.bufferedAmount<16384:
+                        game.send(packet)
+                else:
+                    await ws.send_str(packet)
 
         async def browser():
+            nonlocal rtc_ready
             seen = time.monotonic()
             count = 0
             while True:
@@ -77,20 +126,27 @@ class Gateway(asyncio.DatagramProtocol):
                 kind = m.get("type")
                 if kind=="ping":
                     await ws.send_json(dict(type="pong",at=m.get("at")))
-                elif kind=="input":
-                    self.udp.sendto(encode([channel,m.get("epoch"),m.get("seq"),m.get("turn"),m.get("thrust"),m.get("boost")]),self.core)
-                elif kind in ("join","resume","rematch","leave","fire"):
+                elif kind=="answer_sdp" and peer.signalingState=="have-local-offer":
+                    await peer.setRemoteDescription(RTCSessionDescription(m["sdp"], "answer"))
+                elif kind=="fallback":
+                    rtc_ready = False
+                elif kind in ("input","fire"):
+                    realtime(m)
+                elif kind in ("join","resume","rematch","leave"):
                     writer.write(encode(m)+b"\n")
                     await writer.drain()
 
         tasks = [asyncio.create_task(f()) for f in (browser,reliable,snapshots)]
+        negotiation = asyncio.create_task(offer())
         try:
             await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
         finally:
             self.listeners.discard(queue)
+            tasks.append(negotiation)
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks,return_exceptions=True)
+            await peer.close()
             writer.close()
             await ws.close()
         return ws
@@ -108,7 +164,7 @@ async def serve(port, public):
     loop = asyncio.get_running_loop()
     tcp = await asyncio.start_server(room.connection,HOST,0,limit=4096)
     udp,_ = await loop.create_datagram_endpoint(lambda:room,local_addr=(HOST,0))
-    gateway = Gateway(tcp.sockets[0].getsockname()[1],udp.get_extra_info("sockname")[1])
+    gateway = Gateway(tcp.sockets[0].getsockname()[1],udp.get_extra_info("sockname")[1],public)
     bridge,_ = await loop.create_datagram_endpoint(lambda:gateway,local_addr=(HOST,0))
     room.gateway = bridge.get_extra_info("sockname")
     app = web.Application()

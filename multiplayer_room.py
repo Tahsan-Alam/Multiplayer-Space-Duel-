@@ -26,6 +26,7 @@ class Pilot:
     seq: int = -1
     controls: tuple = IDLE
     updated: float = 0
+    shot_id: int = -1
     fire: bool = False
     ready: bool = False
 
@@ -69,7 +70,7 @@ class Room(asyncio.DatagramProtocol):
         self.epoch += 1
         self.deadline = time.monotonic()+seconds
         for p in filter(None,self.slots):
-            p.controls, p.fire, p.seq = IDLE, False, -1
+            p.controls, p.fire, p.seq, p.shot_id = IDLE, False, -1, -1
         log.info("phase=%s round=%d tick=%d",phase,self.round,self.game.tick)
         state = self.snapshot()
         for sid in self.peers:
@@ -175,9 +176,7 @@ class Room(asyncio.DatagramProtocol):
                 self.promote()
         elif i is not None:
             p = self.slots[i]
-            if kind=="fire" and self.phase=="play" and m.get("epoch")==self.epoch:
-                p.fire = True
-            elif kind=="rematch" and self.phase=="over" and all(self.slots):
+            if kind=="rematch" and self.phase=="over" and all(self.slots):
                 p.ready = True
                 self.tell(sid,type="ready")
                 if all(q.sid and q.ready for q in self.slots):
@@ -206,11 +205,20 @@ class Room(asyncio.DatagramProtocol):
         if addr!=self.gateway or self.phase!="play":
             return
         try:
-            sid, epoch, seq, turn, thrust, boost = json.loads(data)
+            packet = json.loads(data)
+            sid, epoch = packet[:2]
             i = self.seat(sid)
             if i is None or epoch!=self.epoch:
                 return
             p = self.slots[i]
+            if len(packet)==3:
+                shot = packet[2]
+                if type(shot) is int and 0<shot<=2**53-1:
+                    if shot>p.shot_id:
+                        p.shot_id, p.fire = shot, True
+                    self.tell(sid,type="shot_ack",epoch=epoch,shot=shot)
+                return
+            seq, turn, thrust, boost = packet[2:]
             if type(seq) is not int or seq<=p.seq:
                 self.stale += 1
                 return
@@ -239,7 +247,12 @@ class Room(asyncio.DatagramProtocol):
                     turn,thrust,_,boost = p.controls if now-p.updated<.4 else IDLE
                     controls.append((turn,thrust,p.fire,boost))
                     p.fire = False
+                hull = tuple(s.hp for s in self.game.ships)
                 self.game.step(*controls)
+                if hull != tuple(s.hp for s in self.game.ships):
+                    update = self.snapshot()
+                    for sid in self.peers:
+                        self.tell(sid,**update)
                 if self.game.result:
                     a,b = [s.hp for s in self.game.ships]
                     self.result = "Draw" if a==b else ("Blue" if a>b else "Amber")+" wins"

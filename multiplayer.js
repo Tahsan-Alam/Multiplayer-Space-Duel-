@@ -80,6 +80,62 @@ function matchAudio(old,next){
 function send(type,fields={}) {
   if(socket?.readyState===WebSocket.OPEN) socket.send(JSON.stringify({type,...fields}));
 }
+let peer, gameChannel, lastRtc=0, rtcPackets=0, shotId=0, pendingShot=null, lastShot=-Infinity;
+function closePeer(){
+  const old=peer;
+  peer=null;gameChannel=null;
+  if(old)old.close();
+}
+async function answerOffer(offer,ws){
+  if(!window.RTCPeerConnection)return;
+  closePeer();
+  const pc=new RTCPeerConnection({iceServers:offer.stun?[{urls:offer.stun}]:[]});
+  peer=pc;
+  const fallback=()=>{
+    if(peer!==pc)return;
+    closePeer();send("fallback");
+  };
+  pc.onconnectionstatechange=()=>{if(pc.connectionState==="failed")fallback();};
+  pc.ondatachannel=e=>{
+    const ch=e.channel;
+    if(ch.label!=="game" || ch.ordered || ch.maxRetransmits!==0){ch.close();return;}
+    ch.onopen=()=>{
+      if(peer!==pc)return;
+      gameChannel=ch;lastRtc=performance.now();ch.send("ready");
+    };
+    ch.onmessage=event=>{
+      if(peer!==pc)return;
+      lastRtc=performance.now();rtcPackets++;receive(JSON.parse(event.data));
+    };
+    ch.onclose=fallback;
+  };
+  try{
+    await pc.setRemoteDescription({type:"offer",sdp:offer.sdp});
+    await pc.setLocalDescription(await pc.createAnswer());
+    if(pc.iceGatheringState!=="complete"){
+      await new Promise(resolve=>{
+        const done=()=>{clearTimeout(timer);pc.removeEventListener("icegatheringstatechange",changed);resolve();};
+        const changed=()=>{if(pc.iceGatheringState==="complete")done();};
+        const timer=setTimeout(done,3500);
+        pc.addEventListener("icegatheringstatechange",changed);
+        changed();
+      });
+    }
+    if(peer===pc && socket===ws)send("answer_sdp",{sdp:pc.localDescription.sdp});
+  }catch{fallback();}
+}
+function realtime(type,fields){
+  if(gameChannel?.readyState==="open"){
+    if(gameChannel.bufferedAmount<16384)gameChannel.send(JSON.stringify({type,...fields}));
+  }else send(type,fields);
+}
+function requestShot(){
+  const now=performance.now();
+  if(now-lastShot<285)return;
+  lastShot=now;
+  pendingShot={epoch:state.epoch,shot:++shotId};
+  realtime("fire",pendingShot);
+}
 function clearSeat(forget=true){
   if(forget && token && localStorage.getItem(seatKey)===token) localStorage.removeItem(seatKey);
   seat=null; token=""; role="visitor"; ready=false;
@@ -93,14 +149,25 @@ function connect(){
     if(token) send("resume",{token});
     menu();
   };
-  socket.onmessage=e=>{
-    const m=JSON.parse(e.data);
+  socket.onmessage=e=>receive(JSON.parse(e.data));
+  socket.onclose=()=>{
+    closePeer();pendingShot=null;clearTimeout(retryTimer);
+    role="offline"; state=prior=null; keys.clear(); menu();
+    setTimeout(connect,1000);
+  };
+}
+function receive(m){
+    if(m.type==="offer_sdp"){answerOffer(m,socket);return;}
+    if(m.type==="shot_ack"){
+      if(pendingShot?.shot===m.shot && pendingShot.epoch===m.epoch)pendingShot=null;
+      return;
+    }
     if(m.type==="pong"){lastPong=performance.now();rtt=Math.round(lastPong-m.at);return;}
     if(m.type==="state"){
       if(state && m.serial<=state.serial) return;
       matchAudio(state,m);
       prior=state && m.epoch===state.epoch ? state : null;
-      if(!prior){keys.clear();seq=0;ready=false;}
+      if(!prior){keys.clear();seq=0;ready=false;pendingShot=null;lastShot=-Infinity;}
       state=m; arrived=performance.now(); received++;
     } else if(m.type==="seat"){
       seat=m.seat;token=m.token;
@@ -120,13 +187,7 @@ function connect(){
     else if(m.type==="offer") role="offer";
     else if(m.type==="ready") ready=true;
     menu();
-  };
-  socket.onclose=()=>{
-    clearTimeout(retryTimer);
-    role="offline"; state=prior=null; keys.clear(); menu();
-    setTimeout(connect,1000);
-  };
-}
+  }
 function menu(){
   let heading="",detail="",button="";
   nextAction="";
@@ -154,7 +215,7 @@ function menu(){
   $("round").textContent=state.round?"ROUND "+state.round:"LOBBY";
   $("score").textContent=state.wins.join(" – ");
   $("boost").textContent=seat===null?"—":state.ships[seat][4]?Math.ceil(state.ships[seat][4]/60)+"s":"READY";
-  $("stats").textContent="RTT "+rtt+" ms · server tick "+state.tick+" · inputs sent "+sentInputs+" · states received "+received+" · last accepted input "+(state.ack[seat]??"—");
+  $("stats").textContent=(gameChannel?.readyState==="open"?"WebRTC game channel":"WebSocket fallback")+" | RTC snapshots "+rtcPackets+" | WebSocket RTT "+rtt+" ms · server tick "+state.tick+" · inputs sent "+sentInputs+" · states received "+received+" · last accepted input "+(state.ack[seat]??"—");
 }
 $("action").onclick=()=>{if(nextAction)send(nextAction);};
 $("leave").onclick=()=>send("leave");
@@ -162,7 +223,7 @@ function playing(){return seat!==null && state?.phase==="play" && socket.readySt
 const valid=["KeyA","KeyD","KeyS","KeyW","ArrowLeft","ArrowRight","ArrowDown","ArrowUp","ShiftLeft","ShiftRight","Space"];
 function press(code){
   if(!playing())return;
-  if(code==="Space" && !keys.has(code))send("fire",{epoch:state.epoch});
+  if(code==="Space" && !keys.has(code))requestShot();
   keys.add(code);
 }
 window.addEventListener("keydown",e=>{if(playing() && valid.includes(e.code)){e.preventDefault();press(e.code);}});
@@ -176,12 +237,14 @@ const down=(a,b)=>Number(keys.has(a)||keys.has(b));
 const turn=()=>down("KeyD","ArrowRight")-down("KeyA","ArrowLeft");
 setInterval(()=>{
   if(!playing())return;
-  send("input",{epoch:state.epoch,seq:++seq,turn:turn(),thrust:down("KeyW","ArrowUp")-.65*down("KeyS","ArrowDown"),boost:!!down("ShiftLeft","ShiftRight")});
-  if(keys.has("Space"))send("fire",{epoch:state.epoch});
+  realtime("input",{epoch:state.epoch,seq:++seq,turn:turn(),thrust:down("KeyW","ArrowUp")-.65*down("KeyS","ArrowDown"),boost:!!down("ShiftLeft","ShiftRight")});
+  if(pendingShot && performance.now()-lastShot<250)realtime("fire",pendingShot);
+  if(keys.has("Space"))requestShot();
   sentInputs++;
 },1000/30);
 setInterval(()=>{
   if(socket?.readyState!==WebSocket.OPEN)return;
+  if(gameChannel && performance.now()-lastRtc>3000){closePeer();send("fallback");}
   if(performance.now()-lastPong>6000)socket.close();
   else send("ping",{at:performance.now()});
 },1000);

@@ -71,13 +71,18 @@ Use the solo flight keys listed below, or the touch buttons. Hosts and guests fl
 
 ### Network design and course measurements
 
-The browser sends controls over a WebSocket. The public HTTPS invite uses a secure WebSocket to the tunnel. On the laptop, the Python gateway communicates with the authoritative simulation over real loopback TCP and UDP sockets. Both components run in one Python process. UDP is used on this local hop.
+Each browser opens a WebSocket to the laptop for signaling, seats, reconnection and reliable events. The laptop offers an unordered WebRTC data channel with zero automatic retransmissions. Open **Network stats** on each browser to see its active transport and received RTC snapshot count. Gameplay uses the WebSocket during negotiation or when the RTC path is unavailable, so the public invite still works on restricted networks.
 
-| Traffic | Transport between gateway and simulation | Behavior |
+| Traffic | Preferred browser transport | Behavior |
 | --- | --- | --- |
-| Movement, turn and boost | UDP | Browsers sample at 30 Hz. The server discards outdated input sequence numbers and clears idle controls. |
-| World snapshots | UDP | The simulation advances at 60 Hz and sends full snapshots at 20 Hz. The browser interpolates motion and previews local steering. |
-| Fire, seats, results and reconnect | TCP | The server checks phase, cooldown and firing direction, and rejects inputs from earlier phases. A reconnect restores the authoritative state before flight resumes. |
+| Movement, turn and boost | WebRTC | Inputs are sampled at 30 Hz. The simulation discards old sequence numbers. |
+| World snapshots | WebRTC | The laptop simulates at 60 Hz and sends periodic state at 20 Hz. Newer snapshots replace older ones. |
+| Hitscan fire request | WebRTC | Each shot has an ID scoped to the seat and phase. The browser briefly retries the same ID until acknowledged. The host deduplicates it and applies the usual firing cooldown. |
+| Shot receipt, hull changes, match transitions and results | WebSocket | A receipt confirms the request reached the room. Authoritative hull and round updates tell the players what happened. |
+
+The public tunnel serves the page and signaling. WebRTC negotiates its own connection using ICE. Public mode defaults to Cloudflare STUN. For networks requiring a relay, the host supports environment variables `DUEL_TURN_URL`, `DUEL_TURN_USER`, and `DUEL_TURN_PASSWORD` for your TURN service; the host uses these credentials locally. You can override the STUN endpoint with `DUEL_STUN_URL`. [WebRTC TURN guide](https://webrtc.org/getting-started/turn-server/) | [Cloudflare STUN endpoint](https://developers.cloudflare.com/realtime/turn/)
+
+The gateway still forwards controls, shot requests and periodic snapshots over loopback UDP, and reliable events over loopback TCP. The printed Wireshark filter isolates that internal hop. To demonstrate browser WebRTC, record **Network stats** showing an increasing RTC snapshot count and inspect the selected ICE candidate pair in the browser's WebRTC internals during the match.
 
 To collect evidence from your own run:
 
